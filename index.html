@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bluetooth v6 Channel-Sounding Demo</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="app">
+    <header class="hero">
+      <div class="pill">Bluetooth v6 Channel-Sounding Demo</div>
+      <div class="title">Bluetooth v6 Distance Visualizer</div>
+      <p class="subtitle">
+        Connect to your two Bluetooth v6 devices over Web Serial, stream Channel-Sounding output, and see distance estimates rendered large and clear in real time.
+      </p>
+    </header>
+
+    <section class="panel">
+      <div class="controls">
+        <label>
+          Serial device
+          <button id="connectBtn" class="primary">Select & Connect</button>
+          <button id="disconnectBtn" class="secondary" disabled>Disconnect</button>
+        </label>
+        <label>
+          Baud rate
+          <select id="baudSelect">
+            <option value="115200">115200</option>
+            <option value="230400">230400</option>
+            <option value="460800">460800</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <label id="customBaudWrapper" style="display:none;">
+          Custom baud rate
+          <input id="customBaud" type="number" min="9600" step="100" value="115200" />
+        </label>
+      </div>
+      <div class="status-row" id="statusRow">
+        <div class="status-dot" id="statusDot"></div>
+        <span id="statusText">Not connected</span>
+      </div>
+    </section>
+
+    <section class="grid">
+      <article class="panel card" id="rttCard">
+        <h3>Round-Trip Timing</h3>
+        <div class="distance" id="rttValue">--<span class="unit">m</span></div>
+        <div class="meta">
+          <span id="rttSamples" class="badge">Samples: --</span>
+          <span id="rttUpdated" class="badge">Updated: --</span>
+        </div>
+      </article>
+      <article class="panel card" id="pbrCard">
+        <h3>Phase-Based Ranging</h3>
+        <div class="distance" id="pbrValue">--<span class="unit">m</span></div>
+        <div class="meta">
+          <span id="pbrSamples" class="badge">Samples: --</span>
+          <span id="pbrUpdated" class="badge">Updated: --</span>
+        </div>
+      </article>
+    </section>
+
+    <section class="panel">
+      <div class="toolbar">
+        <div>
+          <div class="pill">Live Device Log</div>
+        </div>
+        <div class="actions">
+          <button id="clearLog" class="secondary">Clear log</button>
+          <button id="copyLog" class="secondary">Copy log</button>
+        </div>
+      </div>
+      <div id="log" class="log" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script>
+    const connectBtn = document.getElementById('connectBtn');
+    const disconnectBtn = document.getElementById('disconnectBtn');
+    const baudSelect = document.getElementById('baudSelect');
+    const customBaudWrapper = document.getElementById('customBaudWrapper');
+    const customBaud = document.getElementById('customBaud');
+    const statusDot = document.getElementById('statusDot');
+    const statusText = document.getElementById('statusText');
+    const logEl = document.getElementById('log');
+    const clearLogBtn = document.getElementById('clearLog');
+    const copyLogBtn = document.getElementById('copyLog');
+
+    const rttValue = document.getElementById('rttValue');
+    const rttSamples = document.getElementById('rttSamples');
+    const rttUpdated = document.getElementById('rttUpdated');
+
+    const pbrValue = document.getElementById('pbrValue');
+    const pbrSamples = document.getElementById('pbrSamples');
+    const pbrUpdated = document.getElementById('pbrUpdated');
+
+    const rttCard = document.getElementById('rttCard');
+    const pbrCard = document.getElementById('pbrCard');
+
+    let port;
+    let reader;
+    let keepReading = false;
+
+    class LineBreakTransformer {
+      constructor() {
+        this.chunks = '';
+      }
+      transform(chunk, controller) {
+        this.chunks += chunk;
+        const lines = this.chunks.split(/\r?\n/);
+        this.chunks = lines.pop();
+        lines.forEach((line) => controller.enqueue(line));
+      }
+      flush(controller) {
+        if (this.chunks) controller.enqueue(this.chunks);
+      }
+    }
+
+    const supportsSerial = 'serial' in navigator;
+
+    if (!supportsSerial) {
+      setStatus('Web Serial is not supported in this browser. Use Chrome or Edge.', true);
+      connectBtn.disabled = true;
+    }
+
+    baudSelect.addEventListener('change', () => {
+      customBaudWrapper.style.display = baudSelect.value === 'custom' ? 'block' : 'none';
+    });
+
+    connectBtn.addEventListener('click', async () => {
+      if (!supportsSerial) return;
+      try {
+        const baudRate = resolveBaud();
+        if (!baudRate) {
+          setStatus('Set a valid baud rate first.', true);
+          return;
+        }
+        port = await navigator.serial.requestPort();
+        await port.open({ baudRate });
+        setStatus('Connected. Streaming data...', false, true);
+        toggleButtons(true);
+        startReading();
+      } catch (err) {
+        console.error(err);
+        setStatus(`Connection failed: ${err.message}`, true);
+        toggleButtons(false);
+      }
+    });
+
+    disconnectBtn.addEventListener('click', async () => {
+      await disconnect();
+    });
+
+    clearLogBtn.addEventListener('click', () => {
+      logEl.textContent = '';
+    });
+
+    copyLogBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(logEl.textContent || '');
+        setStatus('Log copied to clipboard.', false, true);
+      } catch (err) {
+        setStatus('Could not copy log.', true);
+      }
+    });
+
+    function resolveBaud() {
+      if (baudSelect.value === 'custom') {
+        const val = Number(customBaud.value);
+        return Number.isFinite(val) && val > 0 ? val : null;
+      }
+      return Number(baudSelect.value);
+    }
+
+    function toggleButtons(isConnected) {
+      connectBtn.disabled = isConnected;
+      disconnectBtn.disabled = !isConnected;
+      baudSelect.disabled = isConnected;
+      customBaud.disabled = isConnected || baudSelect.value !== 'custom';
+    }
+
+    async function disconnect() {
+      keepReading = false;
+      try {
+        if (reader) {
+          await reader.cancel();
+          reader.releaseLock();
+        }
+      } catch (err) {
+        console.warn('Error while cancelling reader', err);
+      }
+      try {
+        if (port) await port.close();
+      } catch (err) {
+        console.warn('Error while closing port', err);
+      }
+      setStatus('Disconnected', false);
+      toggleButtons(false);
+    }
+
+    async function startReading() {
+      if (!port?.readable) return;
+      keepReading = true;
+      const textDecoder = new TextDecoderStream();
+      const readableStreamClosed = port.readable.pipeTo(textDecoder.writable).catch((err) => {
+        console.error('Stream error', err);
+        setStatus('Stream error. Try reconnecting.', true);
+      });
+
+      const lineStream = textDecoder.readable.pipeThrough(new TransformStream(new LineBreakTransformer()));
+      reader = lineStream.getReader();
+
+      try {
+        while (keepReading) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value !== undefined) {
+            appendLog(value);
+            parseLine(value);
+          }
+        }
+      } catch (err) {
+        console.error('Read error', err);
+        setStatus('Read error. Check connection.', true);
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+        await readableStreamClosed.catch(() => {});
+      }
+    }
+
+    function appendLog(line) {
+      const time = new Date().toLocaleTimeString();
+      logEl.textContent += `[${time}] ${line}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function parseLine(line) {
+      const rttMatch = line.match(/Round-Trip\s+Timing\s+method:\s*([\d.]+)\s*meters.*?(\d+)\s*samples/i);
+      if (rttMatch) {
+        const meters = Number(rttMatch[1]);
+        const samples = Number(rttMatch[2]);
+        updateCard('rtt', meters, samples);
+        return;
+      }
+
+      const pbrMatch = line.match(/Phase-Based\s+Ranging\s+method:\s*([\d.]+)\s*meters.*?(\d+)\s*samples/i);
+      if (pbrMatch) {
+        const meters = Number(pbrMatch[1]);
+        const samples = Number(pbrMatch[2]);
+        updateCard('pbr', meters, samples);
+        return;
+      }
+
+      if (/A reliable distance estimate could not be computed/i.test(line)) {
+        setStatus('Device reported unreliable estimate.', true);
+      }
+    }
+
+    function formatDistance(meters) {
+      if (!Number.isFinite(meters)) return { value: '--', unit: 'm' };
+      if (meters < 1) {
+        const cm = meters * 100;
+        const digits = cm >= 10 ? 1 : 2;
+        return { value: cm.toFixed(digits), unit: 'cm' };
+      }
+      return { value: meters.toFixed(3), unit: 'm' };
+    }
+
+    function updateCard(kind, meters, samples) {
+      const now = new Date().toLocaleTimeString();
+      const { value, unit } = formatDistance(meters);
+      if (kind === 'rtt') {
+        rttValue.innerHTML = `${value}<span class="unit">${unit}</span>`;
+        rttSamples.textContent = `Samples: ${samples}`;
+        rttUpdated.textContent = `Updated: ${now}`;
+        flash(rttCard);
+      }
+      if (kind === 'pbr') {
+        pbrValue.innerHTML = `${value}<span class="unit">${unit}</span>`;
+        pbrSamples.textContent = `Samples: ${samples}`;
+        pbrUpdated.textContent = `Updated: ${now}`;
+        flash(pbrCard);
+      }
+      setStatus('Live data streaming.', false, true);
+    }
+
+    function flash(el) {
+      el.animate(
+        [
+          { boxShadow: '0 0 0px rgba(53,212,255,0.0)' },
+          { boxShadow: '0 0 24px rgba(53,212,255,0.6)' },
+          { boxShadow: '0 0 0px rgba(53,212,255,0.0)' },
+        ],
+        { duration: 600, easing: 'ease-out' }
+      );
+    }
+
+    function setStatus(message, isError = false, isSuccess = false) {
+      statusText.textContent = message;
+      statusText.className = isError ? 'error-text' : isSuccess ? 'success-text' : '';
+      statusDot.className = 'status-dot ' + (isError ? 'error' : isSuccess ? 'online' : '');
+    }
+
+    window.addEventListener('unload', disconnect);
+  </script>
+</body>
+</html>
